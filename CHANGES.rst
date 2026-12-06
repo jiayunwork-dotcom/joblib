@@ -8,6 +8,17 @@ In Development
    This version changes the way functions defined in jupyter notebook are hashed.
    This invalidates existing cache and will automatically clear them in these cases.
 
+- Add ``cache_read_guard`` keyword argument to :class:`joblib.Memory`. When
+  provided, the guard callable is consulted before deserializing a cache
+  entry with ``guard((func_id, args_id), output_sha256, metadata_sha256)``,
+  where the digests are the SHA-256 hashes of the raw ``output.pkl`` and
+  ``metadata.json`` bytes. Only an exact ``True`` verdict approves the
+  entry; rejections, missing/unreadable files, malformed metadata and guard
+  exceptions are treated as cache misses without deleting the entry. The
+  guard must be callable and require the local backend, a cache directory
+  and ``mmap_mode=None``. Shelved handles re-approve the current files on
+  every ``.get()`` and raise ``KeyError`` on rejection.
+
 - Keep prefetched batches local to each call to ``Parallel``, so callbacks
   from an interrupted call cannot dispatch batches on a later call.
   https://github.com/joblib/joblib/pull/1967

@@ -11,7 +11,10 @@ is called with the same input arguments.
 import asyncio
 import datetime
 import functools
+import hashlib
 import inspect
+import io
+import json
 import logging
 import os
 import pydoc
@@ -23,7 +26,7 @@ import traceback
 import warnings
 import weakref
 
-from . import hashing
+from . import hashing, numpy_pickle
 from ._store_backends import (
     CacheWarning,  # noqa
     FileSystemStoreBackend,
@@ -161,6 +164,122 @@ _FUNCTION_HASHES = weakref.WeakKeyDictionary()
 
 
 ###############################################################################
+# cache_read_guard machinery
+###############################################################################
+class _CacheReadApproval:
+    """The outcome of a single guard-approved cache read round.
+
+    Attributes
+    ----------
+    call_id: tuple of (str, str)
+        The ``(func_id, args_id)`` pair that was submitted to the guard.
+
+    output_bytes: bytes
+        The complete raw bytes of ``output.pkl`` covered by the approval.
+        These are the exact bytes that must be deserialized.
+
+    metadata: dict
+        The metadata decoded from the approved ``metadata.json`` bytes,
+        guaranteed to be a JSON object.
+
+    output_sha256, metadata_sha256: str
+        Lowercase hexadecimal SHA-256 digests of the raw file bytes.
+    """
+
+    __slots__ = (
+        "call_id",
+        "output_bytes",
+        "metadata",
+        "output_sha256",
+        "metadata_sha256",
+    )
+
+    def __init__(self, call_id, output_bytes, metadata, output_sha256, metadata_sha256):
+        self.call_id = call_id
+        self.output_bytes = output_bytes
+        self.metadata = metadata
+        self.output_sha256 = output_sha256
+        self.metadata_sha256 = metadata_sha256
+
+
+def _cache_entry_filenames(store_backend, call_id):
+    """Return the ``output.pkl`` and ``metadata.json`` paths of an entry."""
+    item_path = os.path.join(store_backend.location, *store_backend._split_id(call_id))
+    return (
+        os.path.join(item_path, "output.pkl"),
+        os.path.join(item_path, "metadata.json"),
+    )
+
+
+def _sha256_hex(data):
+    """Return the lowercase hexadecimal SHA-256 digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _authorize_cache_read(cache_read_guard, store_backend, call_id):
+    """Run one read-and-approve round for a cache entry.
+
+    The complete raw bytes of ``output.pkl`` and ``metadata.json`` are read
+    once, their SHA-256 digests are computed and the guard is called as
+    ``cache_read_guard((func_id, args_id), output_sha256, metadata_sha256)``.
+
+    The entry is approved only when the guard returns exactly ``True``. A
+    missing or unreadable file, a read failure, metadata that cannot be
+    parsed as a JSON object, a guard raising an ``Exception`` or a guard
+    returning anything other than ``True`` all result in ``None``, i.e. a
+    rejection.
+
+    On approval, the returned :class:`_CacheReadApproval` carries the exact
+    output bytes that were hashed and approved. Callers must deserialize
+    those bytes instead of re-reading ``output.pkl`` after the guard
+    returns, which could race with a concurrent writer replacing the entry.
+    """
+    try:
+        output_filename, metadata_filename = _cache_entry_filenames(
+            store_backend, call_id
+        )
+        with store_backend._open_item(output_filename, "rb") as output_file:
+            output_bytes = output_file.read()
+        with store_backend._open_item(metadata_filename, "rb") as metadata_file:
+            metadata_bytes = metadata_file.read()
+        metadata = json.loads(metadata_bytes.decode("utf-8"))
+    except Exception:
+        # Missing file, unreadable file, decoding or JSON parsing failure.
+        return None
+
+    # The metadata file must describe a JSON object.
+    if not isinstance(metadata, dict):
+        return None
+
+    output_sha256 = _sha256_hex(output_bytes)
+    metadata_sha256 = _sha256_hex(metadata_bytes)
+
+    try:
+        guard_result = cache_read_guard(call_id, output_sha256, metadata_sha256)
+    except Exception:
+        # A failing guard is a rejection, never an error propagated to the
+        # caller (KeyboardInterrupt/SystemExit are BaseException and still
+        # propagate).
+        return None
+
+    if guard_result is not True:
+        return None
+
+    return _CacheReadApproval(
+        call_id=call_id,
+        output_bytes=output_bytes,
+        metadata=metadata,
+        output_sha256=output_sha256,
+        metadata_sha256=metadata_sha256,
+    )
+
+
+def _load_approved_output(approval):
+    """Deserialize the exact output bytes covered by an approval round."""
+    return numpy_pickle.load(io.BytesIO(approval.output_bytes))
+
+
+###############################################################################
 # class `MemorizedResult`
 ###############################################################################
 class MemorizedResult(Logger):
@@ -200,9 +319,11 @@ class MemorizedResult(Logger):
         verbose=0,
         timestamp=None,
         metadata=None,
+        cache_read_guard=None,
     ):
         Logger.__init__(self)
         self._call_id = call_id
+        self.cache_read_guard = cache_read_guard
         self.store_backend = _store_backend_factory(
             backend,
             location,
@@ -234,6 +355,9 @@ class MemorizedResult(Logger):
 
     def get(self):
         """Read value from cache and return it."""
+        if self.cache_read_guard is not None:
+            return self._get_guarded()
+
         try:
             return self.store_backend.load_item(
                 self._call_id,
@@ -241,6 +365,36 @@ class MemorizedResult(Logger):
                 metadata=self.metadata,
                 verbose=self.verbose,
             )
+        except ValueError as exc:
+            new_exc = KeyError(
+                "Error while trying to load a MemorizedResult's value. "
+                "It seems that this folder is corrupted : {}".format(
+                    os.path.join(self.store_backend.location, *self._call_id)
+                )
+            )
+            raise new_exc from exc
+
+    def _get_guarded(self):
+        """Re-read and re-approve the current entry on every ``get`` call.
+
+        The approval round reads the files as they are at call time and the
+        value is deserialized from the exact approved output bytes. Any
+        rejection (missing/unreadable file, bad metadata, guard failure or
+        non-``True`` verdict) raises ``KeyError``.
+        """
+        approval = _authorize_cache_read(
+            self.cache_read_guard, self.store_backend, self._call_id
+        )
+        if approval is None:
+            raise KeyError(
+                "Cache read guard rejected the cached entry at {} "
+                "(the entry is missing, unreadable, has invalid metadata "
+                "or its digests are not approved).".format(
+                    os.path.join(self.store_backend.location, *self._call_id)
+                )
+            )
+        try:
+            return _load_approved_output(approval)
         except ValueError as exc:
             new_exc = KeyError(
                 "Error while trying to load a MemorizedResult's value. "
@@ -405,6 +559,16 @@ class MemorizedFunc(Logger):
         the callback is called with the cache entry's metadata as its sole
         argument. If it returns True, the cached result is returned, else the
         cache for these arguments is cleared and the result is recomputed.
+
+    cache_read_guard: callable, optional
+        Security guard used to authorize reading cache entries that may have
+        been written by another process. When provided, it is called as
+        ``guard((func_id, args_id), output_sha256, metadata_sha256)`` with the
+        lowercase hexadecimal SHA-256 digests of the complete raw
+        ``output.pkl`` and ``metadata.json`` bytes. The entry is used only if
+        the guard returns exactly ``True``; any other return value or raised
+        ``Exception`` is treated as a cache miss. See
+        :class:`Memory` for the configuration constraints.
     """
 
     # ------------------------------------------------------------------------
@@ -422,12 +586,14 @@ class MemorizedFunc(Logger):
         verbose=1,
         timestamp=None,
         cache_validation_callback=None,
+        cache_read_guard=None,
     ):
         Logger.__init__(self)
         self.mmap_mode = mmap_mode
         self.compress = compress
         self.func = func
         self.cache_validation_callback = cache_validation_callback
+        self.cache_read_guard = cache_read_guard
         self.func_id = _build_func_identifier(func)
         self.ignore = ignore if ignore is not None else []
         self._verbose = verbose
@@ -468,29 +634,68 @@ class MemorizedFunc(Logger):
         - Compare the function code with the one from the cached function,
         asserting if it has changed.
         - Check if the function call is present in the cache.
-        - Call `cache_validation_callback` for user define cache validation.
+        - Run the `cache_read_guard` (if any) on the raw entry bytes.
+        - Call `cache_validation_callback` for user define cache validation
+          only after the read guard has approved the entry.
 
         Returns True if the function call is in cache and can be used, and
         returns False otherwise.
         """
+        is_valid, _ = self._check_cache_entry(call_id)
+        return is_valid
+
+    def _check_cache_entry(self, call_id):
+        """Check a cache entry and perform the guarded read approval round.
+
+        Returns a ``(is_valid, approval)`` tuple. ``approval`` is the
+        :class:`_CacheReadApproval` of the single guard round when a guard is
+        configured and the entry is approved, otherwise ``None``.
+
+        A guard rejection (including unreadable or malformed entries) is a
+        plain miss: the cache entry is not deleted. In contrast, a
+        ``cache_validation_callback`` returning false keeps the historical
+        behavior of clearing the entry.
+        """
         # Check if the code of the function has changed
         if not self._check_previous_func_code(stacklevel=5):
-            return False
+            return False, None
 
         # Check if this specific call is in the cache
         if not self.store_backend.contains_item(call_id):
-            return False
+            return False, None
 
-        # Call the user defined cache validation callback
-        metadata = self.store_backend.get_metadata(call_id)
+        if self.cache_read_guard is None:
+            # No read guard: preserve the historical behavior, including the
+            # lenient metadata loading and the validation callback.
+            metadata = self.store_backend.get_metadata(call_id)
+            if (
+                self.cache_validation_callback is not None
+                and not self.cache_validation_callback(metadata)
+            ):
+                self.store_backend.clear_item(call_id)
+                return False, None
+            return True, None
+
+        # Guarded path: read both raw files exactly once and ask the guard
+        # to approve the pair. The returned approval keeps the exact output
+        # bytes to deserialize in the same round.
+        approval = _authorize_cache_read(
+            self.cache_read_guard, self.store_backend, call_id
+        )
+        if approval is None:
+            # Rejection only counts as a miss; never remove the entry here.
+            return False, None
+
+        # The guard approved the entry: only now hand the corresponding
+        # metadata to the user validation callback.
         if (
             self.cache_validation_callback is not None
-            and not self.cache_validation_callback(metadata)
+            and not self.cache_validation_callback(approval.metadata)
         ):
             self.store_backend.clear_item(call_id)
-            return False
+            return False, None
 
-        return True
+        return True, approval
 
     def _cached_call(self, args, kwargs, shelving):
         """Call wrapped function and cache result, or read cache if available.
@@ -539,13 +744,26 @@ class MemorizedFunc(Logger):
         # Compare the function code with the previous to see if the
         # function code has changed and check if the results are present in
         # the cache.
-        if self._is_in_cache_and_valid(call_id):
+        is_valid, approval = self._check_cache_entry(call_id)
+        if is_valid:
             if shelving:
-                return self._get_memorized_result(call_id), {}
+                return (
+                    self._get_memorized_result(
+                        call_id,
+                        metadata=approval.metadata if approval is not None else None,
+                    ),
+                    {},
+                )
 
             try:
                 start_time = time.time()
-                output = self._load_item(call_id)
+                if approval is not None:
+                    # Deserialize the exact output bytes approved in this
+                    # round, without re-reading the file (which could have
+                    # been replaced by a concurrent writer meanwhile).
+                    output = _load_approved_output(approval)
+                else:
+                    output = self._load_item(call_id)
                 if self._verbose > 4:
                     self._print_duration(
                         time.time() - start_time, context="cache loaded "
@@ -908,6 +1126,7 @@ class MemorizedFunc(Logger):
             metadata=metadata,
             timestamp=self.timestamp,
             verbose=self._verbose - 1,
+            cache_read_guard=self.cache_read_guard,
         )
 
     def _load_item(self, call_id, metadata=None):
@@ -1004,6 +1223,30 @@ class Memory(Logger):
     backend_options: dict, optional
         Contains a dictionary of named parameters used to configure
         the store backend.
+
+    cache_read_guard: callable, optional
+        Optional security guard consulted before deserializing a cache entry
+        that may have been written by another process. When provided, it
+        must be callable and the ``Memory`` must use the local filesystem
+        backend (``backend='local'``) with a non-``None`` ``location`` and
+        ``mmap_mode=None``; otherwise a ``ValueError`` is raised at
+        construction.
+
+        On every cache read attempt (regular calls,
+        :meth:`~MemorizedFunc.check_call_in_cache` and
+        :meth:`~MemorizedFunc.call_and_shelve`, as well as every
+        :meth:`MemorizedResult.get` on a shelved handle), joblib reads the
+        complete raw bytes of the entry's ``output.pkl`` and
+        ``metadata.json`` files and calls::
+
+            guard((func_id, args_id), output_sha256, metadata_sha256)
+
+        where the digests are the lowercase hexadecimal SHA-256 hashes of
+        the raw file bytes. The entry is used only when the guard returns
+        exactly ``True``. Any other return value, an exception raised by the
+        guard, a missing/unreadable file or metadata that is not a JSON
+        object is treated as a cache miss; the rejected entry is not
+        deleted. When ``None`` (the default), caching behaves as usual.
     """
 
     # ------------------------------------------------------------------------
@@ -1018,6 +1261,7 @@ class Memory(Logger):
         compress=False,
         verbose=1,
         backend_options=None,
+        cache_read_guard=None,
     ):
         Logger.__init__(self)
         self._verbose = verbose
@@ -1025,9 +1269,32 @@ class Memory(Logger):
         self.timestamp = time.time()
         self.backend = backend
         self.compress = compress
+        self.cache_read_guard = cache_read_guard
         if backend_options is None:
             backend_options = {}
         self.backend_options = backend_options
+
+        if cache_read_guard is not None:
+            # Validate the guard configuration before constructing the
+            # backend so that misconfiguration consistently raises
+            # ValueError (an unknown backend would otherwise raise
+            # TypeError from the backend factory).
+            if not callable(cache_read_guard):
+                raise ValueError(
+                    "cache_read_guard must be a callable with signature "
+                    "guard((func_id, args_id), output_sha256, "
+                    f"metadata_sha256); got {cache_read_guard!r}."
+                )
+            if backend != "local":
+                raise ValueError(
+                    "cache_read_guard requires the local store backend "
+                    f"(backend='local'); got backend={backend!r}."
+                )
+            if mmap_mode is not None:
+                raise ValueError(
+                    "cache_read_guard requires mmap_mode=None; "
+                    f"got mmap_mode={mmap_mode!r}."
+                )
 
         if compress and mmap_mode is not None:
             warnings.warn("Compressed results cannot be memmapped", stacklevel=2)
@@ -1044,6 +1311,16 @@ class Memory(Logger):
                 compress=compress, mmap_mode=mmap_mode, **backend_options
             ),
         )
+
+        if cache_read_guard is not None and (
+            not isinstance(self.store_backend, FileSystemStoreBackend)
+            or getattr(self.store_backend, "location", None) is None
+        ):
+            raise ValueError(
+                "cache_read_guard requires a cache directory: Memory "
+                "location must not be None and the 'local' filesystem "
+                "backend must be used."
+            )
 
     def cache(
         self,
@@ -1144,6 +1421,7 @@ class Memory(Logger):
             verbose=verbose,
             timestamp=self.timestamp,
             cache_validation_callback=cache_validation_callback,
+            cache_read_guard=self.cache_read_guard,
         )
 
     def clear(self, warn=True):

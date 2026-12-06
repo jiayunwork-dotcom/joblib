@@ -540,6 +540,98 @@ Note a validity duration for cached results can be defined via
     Function run
 
 
+Restricting cache reads with ``cache_read_guard``
+-------------------------------------------------
+
+A ``Memory`` cache directory can be shared with other processes or copied
+from another machine. Cache values are deserialized with ``pickle``, so an
+untrusted ``output.pkl`` must never be loaded blindly. The
+``cache_read_guard`` keyword argument of :class:`~joblib.Memory` adds an
+explicit approval step before any cache entry is deserialized:
+
+.. code-block:: python
+
+    from joblib import Memory
+
+    ALLOWLIST = set()  # populated with trusted digest records
+
+    def my_read_guard(call_id, output_sha256, metadata_sha256):
+        func_id, args_id = call_id
+        # Return True only for entries whose two digests are trusted.
+        return (func_id, args_id, output_sha256, metadata_sha256) in ALLOWLIST
+
+    memory = Memory(
+        location="./shared_cache",
+        cache_read_guard=my_read_guard,
+    )
+
+When a guard is provided, it must be callable and the ``Memory`` must use
+the local filesystem backend (``backend="local"``), a non-``None``
+``location`` and ``mmap_mode=None``; otherwise a ``ValueError`` is raised
+when the ``Memory`` is constructed.
+
+On every cache read attempt — a regular call,
+:meth:`~joblib.MemorizedFunc.check_call_in_cache` or
+:meth:`~joblib.MemorizedFunc.call_and_shelve`, and every
+:meth:`~joblib.MemorizedResult.get` on a shelved handle — joblib reads the
+complete raw bytes of the entry's ``output.pkl`` and ``metadata.json``
+files, computes their lowercase hexadecimal SHA-256 digests and calls::
+
+    guard((func_id, args_id), output_sha256, metadata_sha256)
+
+The entry is used only when the guard returns exactly ``True``. Any other
+return value, an exception raised by the guard, a missing or unreadable
+file, or metadata that cannot be parsed as a JSON object is treated as a
+cache miss: the wrapped function is recomputed (for regular calls) and the
+rejected entry is **not** deleted. A shelved handle re-runs the guard on
+the files present at each :meth:`~joblib.MemorizedResult.get` call and
+raises ``KeyError`` when the entry is rejected.
+
+The guard is consulted before ``cache_validation_callback``: the
+validation callback only receives the metadata of a guard-approved entry.
+The value is deserialized from the exact ``output.pkl`` bytes approved in
+that read round, so a concurrent writer replacing the entry while the
+guard is running cannot cause a different, unapproved pair of files to be
+loaded.
+
+A digest allowlist can be prepared from a cache produced by a trusted
+process by scanning its entry directories and hashing the two files:
+
+.. code-block:: python
+
+    import hashlib
+    from pathlib import Path
+    from joblib._store_backends import FileSystemStoreBackend, _check_hex
+
+    def prepare_digest_allowlist(cache_dir):
+        backend = FileSystemStoreBackend()
+        backend.configure(str(cache_dir), verbose=0)
+        allowlist = set()
+        for item in backend.get_items():
+            item_dir = Path(item.path)
+            parts = item_dir.relative_to(cache_dir).parts
+            if _check_hex(parts[-1], 32):
+                args_id, func_parts = parts[-1], parts[:-1]
+            else:  # current tree: <args_id[:3]>/<args_id[3:]>
+                args_id = parts[-2] + parts[-1]
+                func_parts = parts[:-2]
+            func_id = "/".join(func_parts)
+            out_hash = hashlib.sha256((item_dir / "output.pkl").read_bytes()).hexdigest()
+            meta_hash = hashlib.sha256((item_dir / "metadata.json").read_bytes()).hexdigest()
+            allowlist.add(((func_id, args_id), out_hash, meta_hash))
+        return allowlist
+
+    ALLOWLIST = prepare_digest_allowlist("./trusted_cache")
+
+    def allowlist_guard(call_id, output_sha256, metadata_sha256):
+        return (call_id, output_sha256, metadata_sha256) in ALLOWLIST
+
+See ``examples/memory_cache_read_guard.py`` for a complete runnable
+workflow including tamper detection and the shelved-handle behavior. When
+``cache_read_guard`` is ``None`` (the default), joblib behaves exactly as
+before.
+
+
 .. _memory_reference:
 
 Reference documentation of the :class:`~joblib.Memory` class
