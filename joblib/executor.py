@@ -31,6 +31,7 @@ class MemmappingExecutor(_ReusablePoolExecutor):
         env=None,
         temp_folder=None,
         context_id=None,
+        isolate_memmap=False,
         **backend_args,
     ):
         """Factory for ReusableExecutor with automatic memmapping for large
@@ -43,6 +44,9 @@ class MemmappingExecutor(_ReusablePoolExecutor):
         executor_args.update(
             dict(timeout=timeout, initializer=initializer, initargs=initargs)
         )
+        # The isolation flag changes the result reducers: two executors built
+        # with a different value must never be considered equivalent.
+        executor_args["isolate_memmap"] = bool(isolate_memmap)
         current_args = getattr(_local_executor_args, "args", None)
         reuse = current_args is None or current_args == executor_args
         _local_executor_args.args = executor_args
@@ -58,6 +62,7 @@ class MemmappingExecutor(_ReusablePoolExecutor):
         job_reducers, result_reducers = get_memmapping_reducers(
             unlink_on_gc_collect=True,
             temp_folder_resolver=manager.resolve_temp_folder_name,
+            isolate_memmap=isolate_memmap,
             **backend_args,
         )
         _executor, executor_is_reused = super().get_reusable_executor(

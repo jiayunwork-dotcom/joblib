@@ -1091,6 +1091,22 @@ class Parallel(Logger):
         disable memmapping, other modes defined in the numpy.memmap doc:
         https://numpy.org/doc/stable/reference/generated/numpy.memmap.html
         Also, see 'max_nbytes' parameter documentation for more details.
+    isolate_memmap: bool, default=False
+        If True, each ``numpy.memmap`` (and each ``numpy.ndarray`` view
+        backed by one) passed as a direct positional or keyword argument
+        of a ``delayed`` task is snapshotted into a private memory-mapped
+        file when the task is taken from the input iterable. Workers open
+        these private copies instead of the original mappings: they can
+        edit the arrays in place without any chance of altering the
+        parent process arrays, the source files or the data seen by the
+        other jobs, while views of a same mapping still share their
+        memory inside a job. Arrays returned by a job keep the values
+        written in the job and are detached from the mapping files once
+        the parallel call is over. This is only supported with the
+        ``"loky"`` backend and an effective number of workers of at
+        least 2; a ``ValueError`` is raised otherwise, before any job is
+        run. When False, memmapped arrays are shared with the workers as
+        usual.
     backend_kwargs: dict, optional
         Additional parameters to pass to the backend `configure` method.
 
@@ -1231,6 +1247,7 @@ class Parallel(Logger):
         mmap_mode=default_parallel_config["mmap_mode"],
         prefer=default_parallel_config["prefer"],
         require=default_parallel_config["require"],
+        isolate_memmap=False,
         **backend_kwargs,
     ):
         # Initiate parent Logger class state
@@ -1239,6 +1256,13 @@ class Parallel(Logger):
         # Interpret n_jobs=None as 'unset'
         if n_jobs is None:
             n_jobs = default_parallel_config["n_jobs"]
+
+        if not isinstance(isolate_memmap, bool):
+            raise ValueError(
+                "Expected `isolate_memmap` parameter to be a boolean, "
+                f"but got {isolate_memmap!r} instead."
+            )
+        self.isolate_memmap = isolate_memmap
 
         active_backend, context_config = _get_active_backend(
             prefer=prefer, require=require, verbose=verbose
@@ -1530,8 +1554,17 @@ class Parallel(Logger):
 
                 # enqueue n_jobs batches in a local queue
                 for i in range(0, len(islice), final_batch_size):
+                    slice_items = islice[i : i + final_batch_size]
+                    if self._memmap_isolator is not None:
+                        # Snapshot the protected memmap-backed arguments of
+                        # each task at the moment the task is pulled out of
+                        # the user's iterable.
+                        slice_items = [
+                            self._memmap_isolator.isolate_task(task)
+                            for task in slice_items
+                        ]
                     tasks = BatchedCalls(
-                        islice[i : i + final_batch_size],
+                        slice_items,
                         self._backend.get_nested_backend(),
                         self._reducer_callback,
                         self._pickle_cache,
@@ -1989,6 +2022,31 @@ class Parallel(Logger):
             n_jobs = self._initialize_backend()
         else:
             n_jobs = self._effective_n_jobs()
+
+        if self.isolate_memmap:
+            # The effective backend and worker count are only known once
+            # the backend has been configured (it can for instance fall
+            # back to the sequential backend). Validate again here, before
+            # any task gets to run.
+            if not isinstance(self._backend, LokyBackend):
+                raise ValueError(
+                    "`isolate_memmap=True` is only supported with the "
+                    f"'loky' backend, but got {self._backend.__class__.__name__}."
+                )
+            if n_jobs < 2:
+                raise ValueError(
+                    "`isolate_memmap=True` requires at least 2 effective "
+                    f"workers, but got n_jobs={n_jobs}."
+                )
+            from ._memmap_isolation import MemmapIsolator
+
+            temp_folder_manager = self._backend._workers._temp_folder_manager
+            temp_folder_manager.set_current_context(self._id)
+            self._memmap_isolator = MemmapIsolator(
+                temp_folder_manager.resolve_temp_folder_name
+            )
+        else:
+            self._memmap_isolator = None
 
         if n_jobs == 1:
             # If n_jobs==1, run the computation sequentially and return

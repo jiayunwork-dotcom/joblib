@@ -533,6 +533,7 @@ def get_memmapping_reducers(
     verbose=0,
     prewarm=False,
     unlink_on_gc_collect=True,
+    isolate_memmap=False,
     **kwargs,
 ):
     """Construct a pair of memmapping reducer linked to a tmpdir.
@@ -540,6 +541,12 @@ def get_memmapping_reducers(
     This function manage the creation and the clean up of the temporary folders
     underlying the memory maps and should be use to get the reducers necessary
     to construct joblib pool or executor.
+
+    When ``isolate_memmap`` is True, the backward reducer is a stateful
+    object aware of the private files created by
+    ``Parallel(isolate_memmap=True)``: it sends isolated arrays back as
+    in-memory arrays while preserving the shared-memory relationships
+    between the views of a same mapping inside a result.
     """
     if forward_reducers is None:
         forward_reducers = dict()
@@ -565,8 +572,14 @@ def get_memmapping_reducers(
         # pickles in-memory numpy.ndarray without dumping them as memmap
         # to avoid confusing the caller and make it tricky to collect the
         # temporary folder
-        backward_reducers[np.ndarray] = reduce_array_memmap_backward
-        backward_reducers[np.memmap] = reduce_array_memmap_backward
+        if isolate_memmap:
+            from ._memmap_isolation import IsolatedArrayBackwardReducer
+
+            backward_reduce_ndarray = IsolatedArrayBackwardReducer()
+        else:
+            backward_reduce_ndarray = reduce_array_memmap_backward
+        backward_reducers[np.ndarray] = backward_reduce_ndarray
+        backward_reducers[np.memmap] = backward_reduce_ndarray
 
     return forward_reducers, backward_reducers
 

@@ -43,6 +43,16 @@ In Development
   arrays between worker processes.
   https://github.com/joblib/joblib/pull/1940
 
+- Add an ``isolate_memmap`` parameter to :class:`joblib.Parallel`. When set
+  to ``True`` (only supported with the ``"loky"`` backend and at least two
+  workers), each ``numpy.memmap`` and memmap-backed ``numpy.ndarray`` view
+  passed as a direct argument of a ``delayed`` task is snapshotted into a
+  private file when the task is pulled from the input iterable. Workers can
+  then edit the arrays in place without affecting the parent process, the
+  source file or the other jobs, while views of a same mapping keep sharing
+  their writes inside a job and returned arrays keep their job-local values
+  once the parallel call is over.
+
 - Fix ``Logger.info`` to log to its configured namespace instead of the
   root logger.
   https://github.com/joblib/joblib/pull/1919

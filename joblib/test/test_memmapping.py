@@ -190,6 +190,395 @@ def test_parallel_preserves_returned_copy_on_write_memmap_edits(
     np.testing.assert_array_equal(np.load(path), original)
 
 
+@pytest.fixture
+def memmap_mapping(tmp_path):
+    """A writable numpy.memmap with a few overlapping ndarray views."""
+    path = tmp_path / "isolated.mmap"
+    backing = np.memmap(path, dtype=np.int64, mode="w+", shape=(8,))
+    backing[:] = np.arange(8)
+    yield {
+        "path": path,
+        "backing": backing,
+        "left": backing[:4],
+        "right": backing[3:7],
+    }
+    # Drop the mappings before the tmp_path fixture removes the folder.
+    del backing
+
+
+def _edit_overlapping_views(left, right):
+    """Worker helper: edit two overlapping views and return what each sees."""
+    assert has_shareable_memory(left)
+    assert has_shareable_memory(right)
+    left[:] = 100
+    seen_through_right = right.tolist()
+    right[0] = 200
+    return left.tolist(), seen_through_right, right.tolist()
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_invalid_argument():
+    # The option must be a plain boolean.
+    for bad_value in (1, 0, "true", None, (True,)):
+        with raises(ValueError):
+            Parallel(n_jobs=2, isolate_memmap=bad_value)
+
+
+@with_numpy
+@with_multiprocessing
+@parametrize("backend", ["threading", "sequential", "multiprocessing"])
+def test_isolate_memmap_requires_loky_backend(backend):
+    with raises(ValueError):
+        Parallel(n_jobs=2, backend=backend, isolate_memmap=True)(
+            delayed(identity)(1) for _ in range(2)
+        )
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_requires_two_workers():
+    ran = []
+
+    def marker(x):
+        ran.append(x)
+        return x
+
+    with raises(ValueError):
+        Parallel(n_jobs=1, isolate_memmap=True)(delayed(marker)(i) for i in range(2))
+    # The validation happens before any job function runs.
+    assert ran == []
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_preserves_view_metadata_and_isolates_writes(
+    memmap_mapping,
+):
+    mapping = memmap_mapping
+    backing, left, right = mapping["backing"], mapping["left"], mapping["right"]
+
+    def inspect(view):
+        return view.dtype, view.shape, view.strides, view.flags.writeable
+
+    dtype, shape, strides, writeable = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(inspect)(left) for _ in range(1)
+    )[0]
+    assert dtype == left.dtype
+    assert shape == left.shape
+    assert strides == left.strides
+    assert writeable is True
+
+    left_seen, right_saw, right_after = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(_edit_overlapping_views)(left, right) for _ in range(1)
+    )[0]
+    # Views of a same mapping inside a job share their writes: the write
+    # to right[0] (which overlaps left[3]) is visible through both views.
+    assert left_seen == [100, 100, 100, 200]
+    assert right_saw == [100, 4, 5, 6]
+    assert right_after[0] == 200
+    # Neither the parent mapping nor its views are modified.
+    np.testing.assert_array_equal(backing, np.arange(8))
+    np.testing.assert_array_equal(
+        np.memmap(mapping["path"], dtype=np.int64, mode="r", shape=8),
+        np.arange(8),
+    )
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_readonly_flag_is_preserved(memmap_mapping):
+    readonly = np.memmap(memmap_mapping["path"], dtype=np.int64, mode="r", shape=8)
+    assert readonly.flags.writeable is False
+
+    def check(view):
+        return view.flags.writeable, view.tolist()
+
+    writeable, values = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(check)(readonly[1:4]) for _ in range(1)
+    )[0]
+    assert writeable is False
+    assert values == [1, 2, 3]
+
+    # The worker can still make its own private copy writable without
+    # touching the source.
+    def force_write(view):
+        view.flags.writeable = True
+        view[:] = 55
+        return view.tolist()
+
+    edited = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(force_write)(readonly[1:4]) for _ in range(1)
+    )[0]
+    assert edited == [55, 55, 55]
+    np.testing.assert_array_equal(memmap_mapping["backing"], np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_jobs_in_same_batch_cannot_see_each_other(
+    memmap_mapping,
+):
+    backing = memmap_mapping["backing"]
+    view = backing[:5]
+
+    def write_job(view, tag):
+        view[:] = tag
+        return view.tolist()
+
+    tags = [111, 222, 333, 444]
+    results = Parallel(n_jobs=2, batch_size=2, isolate_memmap=True)(
+        delayed(write_job)(view, tag) for tag in tags
+    )
+    assert results == [[tag] * 5 for tag in tags]
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_reused_workers_keep_fresh_snapshots(memmap_mapping):
+    backing = memmap_mapping["backing"]
+
+    def bump(view, value):
+        view[0] = value
+        return view.tolist()
+
+    results = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(bump)(backing[:3], 1000 + i) for i in range(8)
+    )
+    for i, result in enumerate(results):
+        assert result == [1000 + i, 1, 2]
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_independent_mappings_of_same_file(tmp_path):
+    path = tmp_path / "shared.mmap"
+    first = np.memmap(path, dtype=np.int64, mode="w+", shape=(6,))
+    first[:] = np.arange(6)
+    second = np.memmap(path, dtype=np.int64, mode="r+", shape=6)
+    assert first is not second
+
+    def edit_both(a, b):
+        a[:] = 7
+        b[:] = 9
+        return a.tolist(), b.tolist()
+
+    a_values, b_values = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(edit_both)(first, second) for _ in range(1)
+    )[0]
+    # Independently opened mappings get independent private copies.
+    assert a_values == [7] * 6
+    assert b_values == [9] * 6
+    np.testing.assert_array_equal(first, np.arange(6))
+    np.testing.assert_array_equal(second, np.arange(6))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_supports_strided_and_negative_views(memmap_mapping):
+    backing = memmap_mapping["backing"].reshape(2, 4)
+    transposed = backing.T
+    reversed_view = memmap_mapping["backing"][::-1]
+
+    def describe_transposed(view):
+        view[0, :] = -7
+        return view.strides, view.shape, view.dtype, view.tolist()
+
+    strides, shape, dtype, values = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(describe_transposed)(transposed) for _ in range(1)
+    )[0]
+    assert strides == transposed.strides
+    assert shape == transposed.shape
+    assert dtype == transposed.dtype
+    assert values[0] == [-7, -7]
+    np.testing.assert_array_equal(memmap_mapping["backing"], np.arange(8))
+
+    def describe_reversed(view):
+        view[0] = -8
+        return view.strides, view.shape, view.dtype, view.tolist()
+
+    rev_strides, _, _, rev_values = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(describe_reversed)(reversed_view) for _ in range(1)
+    )[0]
+    assert rev_strides == reversed_view.strides
+    assert rev_values[0] == -8
+    np.testing.assert_array_equal(memmap_mapping["backing"], np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_captures_pull_time_values_and_survives_removal(
+    memmap_mapping,
+):
+    path = memmap_mapping["path"]
+    backing = memmap_mapping["backing"]
+
+    def slow_job(view):
+        import time
+
+        time.sleep(0.3)
+        return view.tolist()
+
+    def tasks():
+        # First task snapshots the current values.
+        yield delayed(slow_job)(backing[:])
+        # Mutate the mapping before the remaining tasks are pulled.
+        backing[:] = -1
+        for _ in range(3):
+            # A distinct mapping gets its own pull-time snapshot.
+            reopened = np.memmap(path, dtype=np.int64, mode="r+", shape=8)
+            yield delayed(slow_job)(reopened)
+
+    def tasks_then_remove():
+        iterator = tasks()
+        yield next(iterator)
+        for task in iterator:
+            yield task
+        os.unlink(path)
+
+    results = Parallel(n_jobs=2, pre_dispatch=1, isolate_memmap=True)(
+        tasks_then_remove()
+    )
+    assert results[0] == list(range(8))
+    assert all(result == [-1] * 8 for result in results[1:])
+    assert not os.path.exists(path)
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_returned_views_keep_values_and_share_memory(
+    memmap_mapping,
+):
+    backing = memmap_mapping["backing"]
+    left, right = backing[:4], backing[3:6]
+
+    def edit_and_return(a, b):
+        a[:] = 700
+        b[1] = 800
+        return a, b
+
+    returned_left, returned_right = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(edit_and_return)(left, right) for _ in range(1)
+    )[0]
+    np.testing.assert_array_equal(returned_left, [700] * 4)
+    np.testing.assert_array_equal(returned_right, [700, 800, 5])
+    # The two returned views still share their underlying memory.
+    assert np.shares_memory(returned_left, returned_right)
+    returned_left[3] = -1
+    assert returned_right[0] == -1
+    # They are plain in-memory arrays detached from the mapping file.
+    assert _get_backing_memmap(returned_left) is None
+    assert returned_left.flags.writeable is True
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_returned_arrays_survive_context_exit(memmap_mapping):
+    backing = memmap_mapping["backing"]
+    with Parallel(n_jobs=2, isolate_memmap=True) as parallel:
+        kept = parallel(delayed(identity)(backing[:]) for _ in range(1))[0]
+    # The returned array is usable once Parallel has shut down and does
+    # not depend on the private mapping file anymore.
+    kept[0] = 1234
+    assert kept.tolist() == [1234, 1, 2, 3, 4, 5, 6, 7]
+    assert _get_backing_memmap(kept) is None
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_isolates_after_a_failed_job(memmap_mapping):
+    backing = memmap_mapping["backing"]
+
+    def good(view, value):
+        view[:] = value
+        return view.tolist()
+
+    def bad(view):
+        view[:] = -1234
+        raise RuntimeError("boom")
+
+    tasks = [delayed(bad)(backing[:])] + [
+        delayed(good)(backing[:], 90 + i) for i in range(3)
+    ]
+    with raises(RuntimeError):
+        Parallel(n_jobs=2, isolate_memmap=True)(tasks)
+
+    later = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(good)(backing[:], 50 + i) for i in range(3)
+    )
+    assert later == [[50 + i] * 8 for i in range(3)]
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_captures_copy_on_write_private_edits(tmp_path):
+    path = tmp_path / "cow.npy"
+    original = np.arange(6)
+    np.save(path, original)
+    mapped = np.load(path, mmap_mode="c")
+    mapped[0] = 999  # private copy-on-write edit in the parent process
+
+    def edit(view, expected):
+        np.testing.assert_array_equal(view, expected)
+        view[1] = 4242
+        return view.tolist()
+
+    results = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(edit)(mapped, [999, 1, 2, 3, 4, 5]) for _ in range(2)
+    )
+    # Each task gets its own snapshot carrying the private COW values, and
+    # the edits of one task never leak into the other one.
+    assert results == [
+        [999, 4242, 2, 3, 4, 5],
+        [999, 4242, 2, 3, 4, 5],
+    ]
+    np.testing.assert_array_equal(np.load(path), original)
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_same_view_shared_inside_one_job(memmap_mapping):
+    backing = memmap_mapping["backing"]
+
+    def same_view_twice(a, b):
+        a[0] = 5
+        return a.tolist(), b.tolist(), np.shares_memory(a, b)
+
+    a_values, b_values, shared = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(same_view_twice)(backing[:2], backing[:2]) for _ in range(1)
+    )[0]
+    assert a_values == [5, 1]
+    assert b_values == [5, 1]
+    assert shared is True
+
+    def return_same(v):
+        v[:] = 9
+        return v, v
+
+    first, second = Parallel(n_jobs=2, isolate_memmap=True)(
+        delayed(return_same)(backing[:2]) for _ in range(1)
+    )[0]
+    assert np.shares_memory(first, second)
+    np.testing.assert_array_equal(first, [9, 9])
+    np.testing.assert_array_equal(backing, np.arange(8))
+
+
+@with_numpy
+@with_multiprocessing
+def test_isolate_memmap_false_keeps_shared_memmap_semantics(memmap_mapping):
+    backing = memmap_mapping["backing"]
+    Parallel(n_jobs=2)(
+        delayed(lambda view: view.__setitem__(slice(None), 7))(backing[:])
+        for _ in range(1)
+    )
+    np.testing.assert_array_equal(backing, np.full(8, 7))
+
+
 @with_numpy
 @with_multiprocessing
 @parametrize(

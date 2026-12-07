@@ -759,6 +759,7 @@ class LokyBackend(AutoBatchingMixin, ParallelBackendBase):
             timeout=idle_worker_timeout,
             env=self._prepare_worker_env(n_jobs=n_jobs),
             context_id=parallel._id,
+            isolate_memmap=getattr(parallel, "isolate_memmap", False),
             **memmapping_executor_kwargs,
         )
         self.parallel = parallel
